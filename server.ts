@@ -2,7 +2,7 @@ import 'dotenv/config';
 import express, { type Request, type Response } from 'express';
 import path from 'path';
 import { createServer as createViteServer } from 'vite';
-import { handleChatRequest } from './api/_chatCore.js';
+import chatHandler from './api/chat.js';
 
 const PORT = Number(process.env.PORT) || 3000;
 
@@ -11,7 +11,6 @@ async function startServer() {
 
   app.use(express.json({ limit: '16mb' }));
 
-  // Keep the secret instructions file strictly inaccessible over HTTP
   app.use('/assets/aistudio', (_req: Request, res: Response) => {
     res.status(403).json({ error: 'Forbidden' });
   });
@@ -21,7 +20,7 @@ async function startServer() {
   });
 
   app.post('/api/chat', async (req: Request, res: Response) => {
-    await handleChatRequest(req, res);
+    await chatHandler(req, res);
   });
 
   if (process.env.NODE_ENV !== 'production') {

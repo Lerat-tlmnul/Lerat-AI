@@ -56,10 +56,21 @@ export async function streamChatCompletion(
   if (!response.ok) {
     let errMessage = `Erreur serveur (${response.status})`;
     try {
-      const data = (await response.json()) as { error?: string };
-      if (data?.error) errMessage = data.error;
+      const rawText = await response.text();
+      if (rawText) {
+        try {
+          const data = JSON.parse(rawText) as { error?: string };
+          if (data?.error) {
+            errMessage = data.error;
+          } else {
+            errMessage = `${errMessage}: ${rawText.slice(0, 180)}`;
+          }
+        } catch {
+          errMessage = `${errMessage}: ${rawText.slice(0, 180)}`;
+        }
+      }
     } catch {
-      // Ignore parse failure
+      // Ignore body read failure
     }
     handlers.onError(errMessage);
     return;
