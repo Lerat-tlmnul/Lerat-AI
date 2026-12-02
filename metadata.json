@@ -1,0 +1,6 @@
+{
+  "name": "Lerat 1 Flash",
+  "description": "Interface IA fluide pour mobile et PC propulsée par Lerat 1 Flash avec niveaux de raisonnement ajustables.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
