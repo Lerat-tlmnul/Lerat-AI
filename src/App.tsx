@@ -4,10 +4,8 @@ import { motion, AnimatePresence } from 'motion/react';
 import {
   ArrowDown,
   Menu,
-  Moon,
   PanelLeft,
   SquarePen,
-  Sun,
   X,
 } from 'lucide-react';
 import { auth, googleProvider } from './firebase';
@@ -18,8 +16,10 @@ import type {
   ReasoningLevel,
 } from './types/chat';
 import {
+  loadConversations,
   loadDefaultReasoning,
   loadTheme,
+  saveConversations,
   saveDefaultReasoning,
   saveTheme,
 } from './utils/storage';
@@ -64,6 +64,18 @@ const STARTER_PROMPTS = [
   },
 ];
 
+function createEmptyLocalConversation(reasoningLevel: ReasoningLevel): Conversation {
+  const now = Date.now();
+  return {
+    id: crypto.randomUUID(),
+    title: 'Nouvelle discussion',
+    messages: [],
+    reasoningLevel,
+    createdAt: now,
+    updatedAt: now,
+  };
+}
+
 function buildTitleFromMessage(text: string, hasImages: boolean): string {
   const clean = text.replace(/\s+/g, ' ').trim();
   if (!clean) return hasImages ? 'Analyse d’image' : 'Nouvelle discussion';
@@ -77,13 +89,25 @@ export default function App() {
   const [authLoading, setAuthLoading] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
 
-  const [conversations, setConversations] = useState<Conversation[]>([]);
-  const [draftId, setDraftId] = useState<string>(() => crypto.randomUUID());
-  const [activeId, setActiveId] = useState<string>(() => '');
+  // Local conversations (used seamlessly when not signed in, e.g. on Vercel preview domains)
+  const [localConversations, setLocalConversations] = useState<Conversation[]>(() => {
+    const loaded = loadConversations();
+    return loaded.length > 0
+      ? loaded
+      : [createEmptyLocalConversation(loadDefaultReasoning())];
+  });
+  const [localActiveId, setLocalActiveId] = useState<string>(() => {
+    const loaded = loadConversations();
+    return loaded[0]?.id ?? '';
+  });
+
+  // Cloud conversations & messages when Firebase Auth is active
+  const [cloudConversations, setCloudConversations] = useState<Conversation[]>([]);
+  const [cloudDraftId, setCloudDraftId] = useState<string>(() => crypto.randomUUID());
+  const [cloudActiveId, setCloudActiveId] = useState<string>('');
   const [draftReasoning, setDraftReasoning] = useState<ReasoningLevel>(() =>
     loadDefaultReasoning()
   );
-
   const [firestoreMessages, setFirestoreMessages] = useState<ChatMessage[]>([]);
   const [streamingConvId, setStreamingConvId] = useState<string | null>(null);
   const [streamingAssistant, setStreamingAssistant] = useState<ChatMessage | null>(null);
@@ -100,6 +124,8 @@ export default function App() {
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const autoScrollRef = useRef(true);
 
+  const isCloudMode = Boolean(user);
+
   // Sync dark class on <html>
   useEffect(() => {
     const root = document.documentElement;
@@ -111,32 +137,50 @@ export default function App() {
     saveTheme(theme);
   }, [theme]);
 
-  // Firebase Auth listener
+  // Persist local conversations when not using cloud mode
+  useEffect(() => {
+    saveConversations(localConversations);
+  }, [localConversations]);
+
+  // Ensure localActiveId always points to a valid local conversation
+  useEffect(() => {
+    if (!localConversations.some((c) => c.id === localActiveId)) {
+      if (localConversations.length > 0) {
+        setLocalActiveId(localConversations[0].id);
+      } else {
+        const fresh = createEmptyLocalConversation(loadDefaultReasoning());
+        setLocalConversations([fresh]);
+        setLocalActiveId(fresh.id);
+      }
+    }
+  }, [localConversations, localActiveId]);
+
+  // Firebase Auth listener (non-blocking)
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, (nextUser) => {
       setUser(nextUser);
       setAuthReady(true);
       if (!nextUser) {
-        setConversations([]);
+        setCloudConversations([]);
         setFirestoreMessages([]);
-        setActiveId('');
+        setCloudActiveId('');
       }
     });
     return () => unsub();
   }, []);
 
-  // Subscribe to user's conversations in Firestore
+  // Subscribe to Firestore conversations when signed in
   useEffect(() => {
     if (!authReady || !user) return;
     const unsub = subscribeConversations(
       user.uid,
       (list) => {
-        setConversations(list);
-        setActiveId((curr) => {
-          if (curr && (curr === draftId || list.some((c) => c.id === curr))) {
+        setCloudConversations(list);
+        setCloudActiveId((curr) => {
+          if (curr && (curr === cloudDraftId || list.some((c) => c.id === curr))) {
             return curr;
           }
-          return list[0]?.id ?? draftId;
+          return list[0]?.id ?? cloudDraftId;
         });
       },
       (err) => {
@@ -144,23 +188,33 @@ export default function App() {
       }
     );
     return () => unsub();
-  }, [authReady, user, draftId]);
+  }, [authReady, user, cloudDraftId]);
 
-  const currentConvId = activeId || draftId;
-  const persistedConv = useMemo(
-    () => conversations.find((c) => c.id === currentConvId) ?? null,
-    [conversations, currentConvId]
+  const currentConvId = isCloudMode ? cloudActiveId || cloudDraftId : localActiveId;
+
+  const persistedCloudConv = useMemo(
+    () =>
+      isCloudMode
+        ? cloudConversations.find((c) => c.id === currentConvId) ?? null
+        : null,
+    [isCloudMode, cloudConversations, currentConvId]
   );
 
-  // Subscribe to active conversation's messages in Firestore
+  const activeLocalConv = useMemo(
+    () =>
+      localConversations.find((c) => c.id === localActiveId) ?? localConversations[0],
+    [localConversations, localActiveId]
+  );
+
+  // Subscribe to Firestore messages for active cloud conversation
   useEffect(() => {
-    if (!authReady || !user || !persistedConv) {
+    if (!authReady || !user || !persistedCloudConv) {
       setFirestoreMessages([]);
       return;
     }
     const unsub = subscribeMessages(
       user.uid,
-      persistedConv.id,
+      persistedCloudConv.id,
       (msgs) => {
         setFirestoreMessages(msgs);
         setOptimisticUserMsg((prev) =>
@@ -172,9 +226,8 @@ export default function App() {
       }
     );
     return () => unsub();
-  }, [authReady, user, persistedConv]);
+  }, [authReady, user, persistedCloudConv]);
 
-  // Close overlays on Escape
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
@@ -193,10 +246,16 @@ export default function App() {
     };
   }, []);
 
-  const currentReasoningLevel: ReasoningLevel =
-    persistedConv?.reasoningLevel ?? draftReasoning;
+  const conversationsList = isCloudMode ? cloudConversations : localConversations;
+
+  const currentReasoningLevel: ReasoningLevel = isCloudMode
+    ? persistedCloudConv?.reasoningLevel ?? draftReasoning
+    : activeLocalConv?.reasoningLevel ?? draftReasoning;
 
   const displayedMessages = useMemo(() => {
+    if (!isCloudMode) {
+      return activeLocalConv?.messages ?? [];
+    }
     const base = firestoreMessages.map((m) =>
       sessionImages[m.id] ? { ...m, images: sessionImages[m.id] } : m
     );
@@ -216,6 +275,8 @@ export default function App() {
     }
     return base;
   }, [
+    isCloudMode,
+    activeLocalConv,
     firestoreMessages,
     sessionImages,
     optimisticUserMsg,
@@ -252,7 +313,11 @@ export default function App() {
       await signInWithPopup(auth, googleProvider);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Connexion annulée.';
-      if (!msg.includes('popup-closed-by-user')) {
+      if (msg.includes('unauthorized-domain')) {
+        setAuthError(
+          `Domaine (${window.location.hostname}) non autorisé dans Firebase Auth. Mode local actif.`
+        );
+      } else if (!msg.includes('popup-closed-by-user')) {
         setAuthError(msg);
       }
     } finally {
@@ -264,14 +329,23 @@ export default function App() {
     abortRef.current?.abort();
     setStreamingConvId(null);
     setStreamingAssistant(null);
+    setAuthError(null);
     await signOut(auth);
   };
 
   const handleSelectReasoning = async (level: ReasoningLevel) => {
     saveDefaultReasoning(level);
     setDraftReasoning(level);
-    if (persistedConv) {
-      await updateConversationDoc(persistedConv.id, { reasoningLevel: level });
+    if (isCloudMode) {
+      if (persistedCloudConv) {
+        await updateConversationDoc(persistedCloudConv.id, { reasoningLevel: level });
+      }
+    } else {
+      setLocalConversations((prev) =>
+        prev.map((c) =>
+          c.id === activeLocalConv.id ? { ...c, reasoningLevel: level } : c
+        )
+      );
     }
   };
 
@@ -281,12 +355,21 @@ export default function App() {
       setStreamingConvId(null);
       setStreamingAssistant(null);
     }
-    if (!persistedConv && displayedMessages.length === 0) return;
-    const nextDraft = crypto.randomUUID();
-    setDraftId(nextDraft);
-    setActiveId(nextDraft);
-    setFirestoreMessages([]);
-    setOptimisticUserMsg(null);
+
+    if (isCloudMode) {
+      if (!persistedCloudConv && displayedMessages.length === 0) return;
+      const nextDraft = crypto.randomUUID();
+      setCloudDraftId(nextDraft);
+      setCloudActiveId(nextDraft);
+      setFirestoreMessages([]);
+      setOptimisticUserMsg(null);
+    } else {
+      if (activeLocalConv.messages.length === 0) return;
+      const fresh = createEmptyLocalConversation(activeLocalConv.reasoningLevel);
+      setLocalConversations((prev) => [fresh, ...prev]);
+      setLocalActiveId(fresh.id);
+    }
+
     autoScrollRef.current = true;
     setShowScrollDown(false);
   };
@@ -299,46 +382,71 @@ export default function App() {
       setStreamingAssistant(null);
       setOptimisticUserMsg(null);
     }
-    setActiveId(id);
+    if (isCloudMode) {
+      setCloudActiveId(id);
+    } else {
+      setLocalActiveId(id);
+    }
     autoScrollRef.current = true;
     setShowScrollDown(false);
   };
 
   const handleDeleteChat = async (id: string) => {
-    if (!user) return;
     if (streamingConvId === id) {
       abortRef.current?.abort();
       setStreamingConvId(null);
       setStreamingAssistant(null);
     }
-    await deleteConversationWithMessages(user.uid, id);
-    if (id === currentConvId) {
-      const next = conversations.find((c) => c.id !== id);
-      if (next) {
-        setActiveId(next.id);
-      } else {
-        const nextDraft = crypto.randomUUID();
-        setDraftId(nextDraft);
-        setActiveId(nextDraft);
+
+    if (isCloudMode && user) {
+      await deleteConversationWithMessages(user.uid, id);
+      if (id === currentConvId) {
+        const next = cloudConversations.find((c) => c.id !== id);
+        if (next) {
+          setCloudActiveId(next.id);
+        } else {
+          const nextDraft = crypto.randomUUID();
+          setCloudDraftId(nextDraft);
+          setCloudActiveId(nextDraft);
+        }
       }
+    } else {
+      setLocalConversations((prev) => {
+        const remaining = prev.filter((c) => c.id !== id);
+        if (remaining.length === 0) {
+          const fresh = createEmptyLocalConversation(loadDefaultReasoning());
+          setLocalActiveId(fresh.id);
+          return [fresh];
+        }
+        if (id === localActiveId) {
+          setLocalActiveId(remaining[0].id);
+        }
+        return remaining;
+      });
     }
   };
 
   const handleClearAll = async () => {
-    if (!user) return;
     abortRef.current?.abort();
     setStreamingConvId(null);
     setStreamingAssistant(null);
-    for (const conv of conversations) {
-      await deleteConversationWithMessages(user.uid, conv.id);
+
+    if (isCloudMode && user) {
+      for (const conv of cloudConversations) {
+        await deleteConversationWithMessages(user.uid, conv.id);
+      }
+      const nextDraft = crypto.randomUUID();
+      setCloudDraftId(nextDraft);
+      setCloudActiveId(nextDraft);
+      setFirestoreMessages([]);
+    } else {
+      const fresh = createEmptyLocalConversation(currentReasoningLevel);
+      setLocalConversations([fresh]);
+      setLocalActiveId(fresh.id);
     }
-    const nextDraft = crypto.randomUUID();
-    setDraftId(nextDraft);
-    setActiveId(nextDraft);
-    setFirestoreMessages([]);
   };
 
-  const runAssistantStream = async (
+  const runCloudAssistantStream = async (
     uid: string,
     convId: string,
     historyForApi: ChatMessage[],
@@ -357,10 +465,7 @@ export default function App() {
     let latestAssistant = { ...assistantSeed };
 
     try {
-      const idToken = await auth.currentUser?.getIdToken();
-      if (!idToken) {
-        throw new Error('Session expirée, veuillez vous reconnecter.');
-      }
+      const idToken = await auth.currentUser?.getIdToken().catch(() => null);
 
       await streamChatCompletion(
         historyForApi,
@@ -419,8 +524,111 @@ export default function App() {
     }
   };
 
+  const runLocalAssistantStream = async (
+    convId: string,
+    historyForApi: ChatMessage[],
+    assistantMsgId: string,
+    level: ReasoningLevel
+  ) => {
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    setStreamingConvId(convId);
+    autoScrollRef.current = true;
+
+    const reasoningStartAt = Date.now();
+    let reasoningEndedAt: number | null = null;
+
+    try {
+      await streamChatCompletion(
+        historyForApi,
+        level,
+        null,
+        {
+          onReasoningChunk: (chunk) => {
+            setLocalConversations((prev) =>
+              prev.map((c) =>
+                c.id !== convId
+                  ? c
+                  : {
+                      ...c,
+                      messages: c.messages.map((m) =>
+                        m.id === assistantMsgId
+                          ? { ...m, reasoning: (m.reasoning ?? '') + chunk }
+                          : m
+                      ),
+                    }
+              )
+            );
+          },
+          onContentChunk: (chunk) => {
+            if (reasoningEndedAt === null) {
+              reasoningEndedAt = Date.now();
+            }
+            const duration = reasoningEndedAt - reasoningStartAt;
+            setLocalConversations((prev) =>
+              prev.map((c) =>
+                c.id !== convId
+                  ? c
+                  : {
+                      ...c,
+                      updatedAt: Date.now(),
+                      messages: c.messages.map((m) =>
+                        m.id === assistantMsgId
+                          ? {
+                              ...m,
+                              content: m.content + chunk,
+                              reasoningDurationMs: m.reasoning ? duration : undefined,
+                            }
+                          : m
+                      ),
+                    }
+              )
+            );
+          },
+          onDone: () => {
+            setStreamingConvId((curr) => (curr === convId ? null : curr));
+          },
+          onError: (errMsg) => {
+            setLocalConversations((prev) =>
+              prev.map((c) =>
+                c.id !== convId
+                  ? c
+                  : {
+                      ...c,
+                      messages: c.messages.map((m) =>
+                        m.id === assistantMsgId ? { ...m, error: errMsg } : m
+                      ),
+                    }
+              )
+            );
+            setStreamingConvId((curr) => (curr === convId ? null : curr));
+          },
+        },
+        controller.signal
+      );
+    } catch (err) {
+      if ((err as Error)?.name !== 'AbortError') {
+        const message =
+          err instanceof Error ? err.message : 'Erreur lors de la requête.';
+        setLocalConversations((prev) =>
+          prev.map((c) =>
+            c.id !== convId
+              ? c
+              : {
+                  ...c,
+                  messages: c.messages.map((m) =>
+                    m.id === assistantMsgId ? { ...m, error: message } : m
+                  ),
+                }
+          )
+        );
+      }
+      setStreamingConvId((curr) => (curr === convId ? null : curr));
+    }
+  };
+
   const handleSendMessage = async (text: string, images: ImageAttachment[]) => {
-    if (!user) return;
     const convId = currentConvId;
     const level = currentReasoningLevel;
     const now = Date.now();
@@ -433,23 +641,6 @@ export default function App() {
       createdAt: now,
     };
 
-    if (images.length > 0) {
-      setSessionImages((prev) => ({ ...prev, [userMsg.id]: images }));
-    }
-
-    setOptimisticUserMsg(userMsg);
-
-    if (!persistedConv) {
-      const title = buildTitleFromMessage(text, images.length > 0);
-      await createConversationDoc(user.uid, convId, title, level);
-      setActiveId(convId);
-    } else {
-      await updateConversationDoc(convId, {});
-    }
-
-    await saveMessageDoc(user.uid, convId, userMsg);
-
-    const historyForApi = [...displayedMessages, userMsg];
     const assistantMsg: ChatMessage = {
       id: crypto.randomUUID(),
       role: 'assistant',
@@ -459,11 +650,48 @@ export default function App() {
       createdAt: now + 1,
     };
 
-    await runAssistantStream(user.uid, convId, historyForApi, assistantMsg, level);
+    if (isCloudMode && user) {
+      if (images.length > 0) {
+        setSessionImages((prev) => ({ ...prev, [userMsg.id]: images }));
+      }
+      setOptimisticUserMsg(userMsg);
+
+      if (!persistedCloudConv) {
+        const title = buildTitleFromMessage(text, images.length > 0);
+        await createConversationDoc(user.uid, convId, title, level);
+        setCloudActiveId(convId);
+      } else {
+        await updateConversationDoc(convId, {});
+      }
+
+      await saveMessageDoc(user.uid, convId, userMsg);
+      const historyForApi = [...displayedMessages, userMsg];
+      await runCloudAssistantStream(user.uid, convId, historyForApi, assistantMsg, level);
+    } else {
+      const updatedHistory = [...activeLocalConv.messages, userMsg];
+      const shouldRename = activeLocalConv.messages.length === 0;
+
+      setLocalConversations((prev) =>
+        prev.map((c) =>
+          c.id !== convId
+            ? c
+            : {
+                ...c,
+                title: shouldRename
+                  ? buildTitleFromMessage(text, images.length > 0)
+                  : c.title,
+                updatedAt: now,
+                messages: [...updatedHistory, assistantMsg],
+              }
+        )
+      );
+
+      await runLocalAssistantStream(convId, updatedHistory, assistantMsg.id, level);
+    }
   };
 
   const handleRegenerate = async () => {
-    if (!user || streamingConvId || !persistedConv) return;
+    if (streamingConvId) return;
     const msgs = displayedMessages;
     if (msgs.length === 0) return;
 
@@ -471,10 +699,6 @@ export default function App() {
     const historyWithoutLast =
       last.role === 'assistant' ? msgs.slice(0, -1) : msgs;
     if (historyWithoutLast.length === 0) return;
-
-    if (last.role === 'assistant') {
-      await deleteMessageDoc(persistedConv.id, last.id);
-    }
 
     const level = currentReasoningLevel;
     const assistantMsg: ChatMessage = {
@@ -486,90 +710,51 @@ export default function App() {
       createdAt: Date.now(),
     };
 
-    await runAssistantStream(
-      user.uid,
-      persistedConv.id,
-      historyWithoutLast,
-      assistantMsg,
-      level
-    );
+    if (isCloudMode && user && persistedCloudConv) {
+      if (last.role === 'assistant') {
+        await deleteMessageDoc(persistedCloudConv.id, last.id);
+      }
+      await runCloudAssistantStream(
+        user.uid,
+        persistedCloudConv.id,
+        historyWithoutLast,
+        assistantMsg,
+        level
+      );
+    } else {
+      setLocalConversations((prev) =>
+        prev.map((c) =>
+          c.id !== currentConvId
+            ? c
+            : {
+                ...c,
+                updatedAt: Date.now(),
+                messages: [...historyWithoutLast, assistantMsg],
+              }
+        )
+      );
+      await runLocalAssistantStream(
+        currentConvId,
+        historyWithoutLast,
+        assistantMsg.id,
+        level
+      );
+    }
   };
 
   const handleStopStreaming = () => {
     abortRef.current?.abort();
+    if (!isCloudMode) {
+      setStreamingConvId(null);
+    }
   };
-
-  if (!authReady) {
-    return (
-      <div className="min-h-[100dvh] flex items-center justify-center bg-zinc-50 dark:bg-[#09090B] text-zinc-500 dark:text-zinc-400 text-sm">
-        Chargement...
-      </div>
-    );
-  }
-
-  if (!user) {
-    return (
-      <div className="min-h-[100dvh] flex flex-col bg-zinc-50 dark:bg-[#09090B] text-zinc-900 dark:text-zinc-100">
-        <header className="h-14 px-4 sm:px-6 flex items-center justify-between border-b border-zinc-200/80 dark:border-zinc-800/80">
-          <span className="font-display text-base font-semibold tracking-tight text-zinc-950 dark:text-white">
-            Lerat 1 Flash
-          </span>
-          <button
-            type="button"
-            onClick={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
-            aria-label="Changer de thème"
-            className="min-h-[40px] min-w-[40px] rounded-xl flex items-center justify-center text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-white hover:bg-zinc-200/60 dark:hover:bg-zinc-800/70 transition-colors cursor-pointer"
-          >
-            {theme === 'dark' ? (
-              <Sun className="w-4 h-4 text-amber-400" />
-            ) : (
-              <Moon className="w-4 h-4 text-indigo-500" />
-            )}
-          </button>
-        </header>
-
-        <main className="flex-1 flex items-center justify-center p-6">
-          <motion.div
-            initial={{ opacity: 0, y: 12 }}
-            animate={{ opacity: 1, y: 0 }}
-            transition={{ duration: 0.24, ease: [0.16, 1, 0.3, 1] }}
-            className="max-w-sm w-full p-7 rounded-3xl bg-white dark:bg-zinc-900/80 border border-zinc-200/80 dark:border-zinc-800/80 text-center space-y-6"
-          >
-            <div className="space-y-2">
-              <h1 className="font-display text-2xl sm:text-3xl font-semibold tracking-tight text-zinc-950 dark:text-white text-balance">
-                Lerat 1 Flash
-              </h1>
-              <p className="text-sm text-zinc-500 dark:text-zinc-400 leading-relaxed">
-                Connectez-vous pour accéder à l’API sécurisée via Firebase et synchroniser vos discussions.
-              </p>
-            </div>
-
-            {authError && (
-              <p className="text-xs text-rose-500 bg-rose-500/10 border border-rose-500/20 rounded-xl p-2.5">
-                {authError}
-              </p>
-            )}
-
-            <button
-              type="button"
-              onClick={handleSignIn}
-              disabled={authLoading}
-              className="w-full min-h-[48px] px-5 rounded-xl bg-zinc-900 text-white dark:bg-white dark:text-zinc-950 text-sm font-medium flex items-center justify-center gap-3 hover:opacity-90 active:scale-[0.99] transition-all disabled:opacity-50 cursor-pointer"
-            >
-              <span>{authLoading ? 'Connexion...' : 'Continuer avec Google'}</span>
-            </button>
-          </motion.div>
-        </main>
-      </div>
-    );
-  }
 
   const isStreaming = streamingConvId === currentConvId;
 
   return (
     <div className="h-[100dvh] w-full flex overflow-hidden bg-zinc-50 dark:bg-[#09090B] text-zinc-900 dark:text-zinc-100">
       <Sidebar
-        conversations={conversations}
+        conversations={conversationsList}
         activeId={currentConvId}
         onSelect={handleSelectChat}
         onNewChat={handleNewChat}
@@ -577,12 +762,19 @@ export default function App() {
         onClearAll={handleClearAll}
         theme={theme}
         onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
-        user={{
-          displayName: user.displayName,
-          email: user.email,
-          photoURL: user.photoURL,
-        }}
+        user={
+          user
+            ? {
+                displayName: user.displayName,
+                email: user.email,
+                photoURL: user.photoURL,
+              }
+            : null
+        }
+        onSignIn={handleSignIn}
         onSignOut={handleSignOut}
+        authLoading={authLoading}
+        authError={authError}
         desktopOpen={desktopSidebarOpen}
         mobileOpen={mobileSidebarOpen}
         onCloseMobile={() => setMobileSidebarOpen(false)}

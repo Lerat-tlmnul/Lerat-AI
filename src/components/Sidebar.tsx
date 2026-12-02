@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import {
+  LogIn,
   LogOut,
   MessageSquare,
   Moon,
@@ -27,8 +28,11 @@ interface SidebarProps {
   onClearAll: () => void;
   theme: 'dark' | 'light';
   onToggleTheme: () => void;
-  user: SidebarUser;
+  user: SidebarUser | null;
+  onSignIn: () => void;
   onSignOut: () => void;
+  authLoading: boolean;
+  authError: string | null;
   desktopOpen: boolean;
   mobileOpen: boolean;
   onCloseMobile: () => void;
@@ -59,7 +63,10 @@ function SidebarContent({
   theme,
   onToggleTheme,
   user,
+  onSignIn,
   onSignOut,
+  authLoading,
+  authError,
   onCloseMobile,
   isMobile,
 }: Omit<SidebarProps, 'desktopOpen' | 'mobileOpen'> & { isMobile?: boolean }) {
@@ -72,8 +79,8 @@ function SidebarContent({
       )
     : conversations;
 
-  const userLabel = user.displayName || user.email || 'Compte';
-  const initials = userLabel.slice(0, 1).toUpperCase();
+  const userLabel = user ? user.displayName || user.email || 'Compte' : '';
+  const initials = userLabel ? userLabel.slice(0, 1).toUpperCase() : '';
 
   return (
     <div className="flex flex-col h-full bg-zinc-50 dark:bg-[#0D0D10] border-r border-zinc-200 dark:border-zinc-800/80 select-none">
@@ -222,36 +229,59 @@ function SidebarContent({
           </div>
         )}
 
-        <div className="pt-1.5 mt-1 border-t border-zinc-200/70 dark:border-zinc-800/70 flex items-center justify-between gap-2 px-1">
-          <div className="flex items-center gap-2.5 min-w-0">
-            {user.photoURL ? (
-              <img
-                src={user.photoURL}
-                alt={userLabel}
-                referrerPolicy="no-referrer"
-                className="w-7 h-7 rounded-full object-cover shrink-0 border border-zinc-200 dark:border-zinc-700"
-              />
-            ) : (
-              <div className="w-7 h-7 rounded-full bg-indigo-600 text-white text-xs font-semibold flex items-center justify-center shrink-0">
-                {initials}
+        <div className="pt-1.5 mt-1 border-t border-zinc-200/70 dark:border-zinc-800/70">
+          {user ? (
+            <div className="flex items-center justify-between gap-2 px-1">
+              <div className="flex items-center gap-2.5 min-w-0">
+                {user.photoURL ? (
+                  <img
+                    src={user.photoURL}
+                    alt={userLabel}
+                    referrerPolicy="no-referrer"
+                    className="w-7 h-7 rounded-full object-cover shrink-0 border border-zinc-200 dark:border-zinc-700"
+                  />
+                ) : (
+                  <div className="w-7 h-7 rounded-full bg-indigo-600 text-white text-xs font-semibold flex items-center justify-center shrink-0">
+                    {initials}
+                  </div>
+                )}
+                <div className="min-w-0">
+                  <div className="text-xs font-medium text-zinc-900 dark:text-zinc-100 truncate">
+                    {userLabel}
+                  </div>
+                </div>
               </div>
-            )}
-            <div className="min-w-0">
-              <div className="text-xs font-medium text-zinc-900 dark:text-zinc-100 truncate">
-                {userLabel}
-              </div>
-            </div>
-          </div>
 
-          <button
-            type="button"
-            onClick={onSignOut}
-            title="Se déconnecter"
-            aria-label="Se déconnecter"
-            className="min-h-[38px] min-w-[38px] rounded-lg flex items-center justify-center text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-white hover:bg-zinc-200/60 dark:hover:bg-zinc-800 transition-colors cursor-pointer shrink-0"
-          >
-            <LogOut className="w-4 h-4" />
-          </button>
+              <button
+                type="button"
+                onClick={onSignOut}
+                title="Se déconnecter"
+                aria-label="Se déconnecter"
+                className="min-h-[38px] min-w-[38px] rounded-lg flex items-center justify-center text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-white hover:bg-zinc-200/60 dark:hover:bg-zinc-800 transition-colors cursor-pointer shrink-0"
+              >
+                <LogOut className="w-4 h-4" />
+              </button>
+            </div>
+          ) : (
+            <div className="space-y-1.5">
+              <button
+                type="button"
+                onClick={onSignIn}
+                disabled={authLoading}
+                className="w-full min-h-[40px] px-3 rounded-xl flex items-center gap-2.5 text-xs font-medium text-zinc-700 dark:text-zinc-300 hover:bg-zinc-200/50 dark:hover:bg-zinc-900 transition-colors disabled:opacity-50 cursor-pointer"
+              >
+                <LogIn className="w-4 h-4 text-indigo-500 shrink-0" />
+                <span>
+                  {authLoading ? 'Connexion...' : 'Sync Google (Firebase)'}
+                </span>
+              </button>
+              {authError && (
+                <p className="px-2 text-[11px] leading-snug text-amber-600 dark:text-amber-400">
+                  {authError}
+                </p>
+              )}
+            </div>
+          )}
         </div>
       </div>
     </div>

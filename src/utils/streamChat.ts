@@ -32,16 +32,20 @@ function serializeMessages(messages: ChatMessage[]) {
 export async function streamChatCompletion(
   messages: ChatMessage[],
   reasoningLevel: ReasoningLevel,
-  idToken: string,
+  idToken: string | null | undefined,
   handlers: StreamHandlers,
   signal: AbortSignal
 ): Promise<void> {
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+  };
+  if (idToken) {
+    headers.Authorization = `Bearer ${idToken}`;
+  }
+
   const response = await fetch('/api/chat', {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${idToken}`,
-    },
+    headers,
     body: JSON.stringify({
       messages: serializeMessages(messages),
       reasoningLevel,

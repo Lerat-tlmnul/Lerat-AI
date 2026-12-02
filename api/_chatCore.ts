@@ -150,28 +150,25 @@ export async function handleChatRequest(
     return;
   }
 
-  // Verify Firebase ID token (no IAM required for verifyIdToken)
+  // Verify Firebase ID token if provided (no IAM required for verifyIdToken)
   const authHeader = req.headers.authorization;
   const token =
     typeof authHeader === 'string' && authHeader.startsWith('Bearer ')
       ? authHeader.slice(7).trim()
       : '';
 
-  if (!token) {
-    sendJson(res, 401, { error: 'Authentification Firebase requise.' });
-    return;
-  }
-
-  try {
-    const adminAuth = getFirebaseAdminAuth();
-    const decoded = await adminAuth.verifyIdToken(token);
-    if (!decoded.email_verified) {
-      sendJson(res, 403, { error: 'Adresse e-mail non vérifiée.' });
+  if (token) {
+    try {
+      const adminAuth = getFirebaseAdminAuth();
+      const decoded = await adminAuth.verifyIdToken(token);
+      if (!decoded.email_verified) {
+        sendJson(res, 403, { error: 'Adresse e-mail non vérifiée.' });
+        return;
+      }
+    } catch {
+      sendJson(res, 401, { error: 'Jeton Firebase invalide ou expiré.' });
       return;
     }
-  } catch {
-    sendJson(res, 401, { error: 'Jeton Firebase invalide ou expiré.' });
-    return;
   }
 
   const apiKey = process.env.NVIDIA_API_KEY;
