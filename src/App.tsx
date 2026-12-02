@@ -1,12 +1,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
 import { motion, AnimatePresence } from 'motion/react';
 import {
   ArrowDown,
   Menu,
+  Moon,
   PanelLeft,
   SquarePen,
+  Sun,
   X,
 } from 'lucide-react';
+import { auth, googleProvider } from './firebase';
 import type {
   ChatMessage,
   Conversation,
@@ -14,13 +18,20 @@ import type {
   ReasoningLevel,
 } from './types/chat';
 import {
-  loadConversations,
   loadDefaultReasoning,
   loadTheme,
-  saveConversations,
   saveDefaultReasoning,
   saveTheme,
 } from './utils/storage';
+import {
+  createConversationDoc,
+  deleteConversationWithMessages,
+  deleteMessageDoc,
+  saveMessageDoc,
+  subscribeConversations,
+  subscribeMessages,
+  updateConversationDoc,
+} from './utils/firestoreChat';
 import { streamChatCompletion } from './utils/streamChat';
 import {
   DesktopReasoningBar,
@@ -49,21 +60,9 @@ const STARTER_PROMPTS = [
   {
     title: 'Revue technique',
     prompt:
-      'Quelles sont les failles de sécurité les plus fréquentes dans un proxy Express ?',
+      'Quelles sont les failles de sécurité les plus fréquentes dans une API serverless ?',
   },
 ];
-
-function createEmptyConversation(reasoningLevel: ReasoningLevel): Conversation {
-  const now = Date.now();
-  return {
-    id: crypto.randomUUID(),
-    title: 'Nouvelle discussion',
-    messages: [],
-    reasoningLevel,
-    createdAt: now,
-    updatedAt: now,
-  };
-}
 
 function buildTitleFromMessage(text: string, hasImages: boolean): string {
   const clean = text.replace(/\s+/g, ' ').trim();
@@ -73,44 +72,33 @@ function buildTitleFromMessage(text: string, hasImages: boolean): string {
 
 export default function App() {
   const [theme, setTheme] = useState<'dark' | 'light'>(() => loadTheme());
-  const [conversations, setConversations] = useState<Conversation[]>(() => {
-    const loaded = loadConversations();
-    if (loaded.length > 0) return loaded;
-    return [createEmptyConversation(loadDefaultReasoning())];
-  });
-  const [activeId, setActiveId] = useState<string>(() => {
-    const loaded = loadConversations();
-    return loaded[0]?.id ?? '';
-  });
+  const [user, setUser] = useState<User | null>(null);
+  const [authReady, setAuthReady] = useState(false);
+  const [authLoading, setAuthLoading] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+
+  const [conversations, setConversations] = useState<Conversation[]>([]);
+  const [draftId, setDraftId] = useState<string>(() => crypto.randomUUID());
+  const [activeId, setActiveId] = useState<string>(() => '');
+  const [draftReasoning, setDraftReasoning] = useState<ReasoningLevel>(() =>
+    loadDefaultReasoning()
+  );
+
+  const [firestoreMessages, setFirestoreMessages] = useState<ChatMessage[]>([]);
+  const [streamingConvId, setStreamingConvId] = useState<string | null>(null);
+  const [streamingAssistant, setStreamingAssistant] = useState<ChatMessage | null>(null);
+  const [optimisticUserMsg, setOptimisticUserMsg] = useState<ChatMessage | null>(null);
+  const [sessionImages, setSessionImages] = useState<Record<string, ImageAttachment[]>>({});
 
   const [desktopSidebarOpen, setDesktopSidebarOpen] = useState(true);
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [mobileReasoningOpen, setMobileReasoningOpen] = useState(false);
-  const [streamingConvId, setStreamingConvId] = useState<string | null>(null);
   const [lightboxImage, setLightboxImage] = useState<string | null>(null);
   const [showScrollDown, setShowScrollDown] = useState(false);
 
   const abortRef = useRef<AbortController | null>(null);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const autoScrollRef = useRef(true);
-
-  // Ensure activeId always points to an existing conversation
-  useEffect(() => {
-    if (!conversations.some((c) => c.id === activeId)) {
-      if (conversations.length > 0) {
-        setActiveId(conversations[0].id);
-      } else {
-        const fresh = createEmptyConversation(loadDefaultReasoning());
-        setConversations([fresh]);
-        setActiveId(fresh.id);
-      }
-    }
-  }, [conversations, activeId]);
-
-  const activeConversation = useMemo(
-    () => conversations.find((c) => c.id === activeId) ?? conversations[0],
-    [conversations, activeId]
-  );
 
   // Sync dark class on <html>
   useEffect(() => {
@@ -123,10 +111,68 @@ export default function App() {
     saveTheme(theme);
   }, [theme]);
 
-  // Persist conversations
+  // Firebase Auth listener
   useEffect(() => {
-    saveConversations(conversations);
-  }, [conversations]);
+    const unsub = onAuthStateChanged(auth, (nextUser) => {
+      setUser(nextUser);
+      setAuthReady(true);
+      if (!nextUser) {
+        setConversations([]);
+        setFirestoreMessages([]);
+        setActiveId('');
+      }
+    });
+    return () => unsub();
+  }, []);
+
+  // Subscribe to user's conversations in Firestore
+  useEffect(() => {
+    if (!authReady || !user) return;
+    const unsub = subscribeConversations(
+      user.uid,
+      (list) => {
+        setConversations(list);
+        setActiveId((curr) => {
+          if (curr && (curr === draftId || list.some((c) => c.id === curr))) {
+            return curr;
+          }
+          return list[0]?.id ?? draftId;
+        });
+      },
+      (err) => {
+        console.error('Conversations subscription error:', err);
+      }
+    );
+    return () => unsub();
+  }, [authReady, user, draftId]);
+
+  const currentConvId = activeId || draftId;
+  const persistedConv = useMemo(
+    () => conversations.find((c) => c.id === currentConvId) ?? null,
+    [conversations, currentConvId]
+  );
+
+  // Subscribe to active conversation's messages in Firestore
+  useEffect(() => {
+    if (!authReady || !user || !persistedConv) {
+      setFirestoreMessages([]);
+      return;
+    }
+    const unsub = subscribeMessages(
+      user.uid,
+      persistedConv.id,
+      (msgs) => {
+        setFirestoreMessages(msgs);
+        setOptimisticUserMsg((prev) =>
+          prev && msgs.some((m) => m.id === prev.id) ? null : prev
+        );
+      },
+      (err) => {
+        console.error('Messages subscription error:', err);
+      }
+    );
+    return () => unsub();
+  }, [authReady, user, persistedConv]);
 
   // Close overlays on Escape
   useEffect(() => {
@@ -141,12 +187,42 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
-  // Abort active stream on unmount
   useEffect(() => {
     return () => {
       abortRef.current?.abort();
     };
   }, []);
+
+  const currentReasoningLevel: ReasoningLevel =
+    persistedConv?.reasoningLevel ?? draftReasoning;
+
+  const displayedMessages = useMemo(() => {
+    const base = firestoreMessages.map((m) =>
+      sessionImages[m.id] ? { ...m, images: sessionImages[m.id] } : m
+    );
+    if (
+      optimisticUserMsg &&
+      streamingConvId === currentConvId &&
+      !base.some((m) => m.id === optimisticUserMsg.id)
+    ) {
+      base.push(optimisticUserMsg);
+    }
+    if (
+      streamingAssistant &&
+      streamingConvId === currentConvId &&
+      !base.some((m) => m.id === streamingAssistant.id)
+    ) {
+      base.push(streamingAssistant);
+    }
+    return base;
+  }, [
+    firestoreMessages,
+    sessionImages,
+    optimisticUserMsg,
+    streamingAssistant,
+    streamingConvId,
+    currentConvId,
+  ]);
 
   const scrollToBottom = useCallback((behavior: ScrollBehavior = 'smooth') => {
     const el = scrollContainerRef.current;
@@ -160,180 +236,193 @@ export default function App() {
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
     const isNearBottom = distanceFromBottom < 96;
     autoScrollRef.current = isNearBottom;
-    setShowScrollDown(!isNearBottom && activeConversation.messages.length > 0);
+    setShowScrollDown(!isNearBottom && displayedMessages.length > 0);
   };
 
   useEffect(() => {
     if (autoScrollRef.current) {
       scrollToBottom('auto');
     }
-  }, [activeConversation?.messages, scrollToBottom]);
+  }, [displayedMessages, scrollToBottom]);
 
-  const handleSelectReasoning = (level: ReasoningLevel) => {
+  const handleSignIn = async () => {
+    setAuthError(null);
+    setAuthLoading(true);
+    try {
+      await signInWithPopup(auth, googleProvider);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Connexion annulée.';
+      if (!msg.includes('popup-closed-by-user')) {
+        setAuthError(msg);
+      }
+    } finally {
+      setAuthLoading(false);
+    }
+  };
+
+  const handleSignOut = async () => {
+    abortRef.current?.abort();
+    setStreamingConvId(null);
+    setStreamingAssistant(null);
+    await signOut(auth);
+  };
+
+  const handleSelectReasoning = async (level: ReasoningLevel) => {
     saveDefaultReasoning(level);
-    setConversations((prev) =>
-      prev.map((c) =>
-        c.id === activeConversation.id ? { ...c, reasoningLevel: level } : c
-      )
-    );
+    setDraftReasoning(level);
+    if (persistedConv) {
+      await updateConversationDoc(persistedConv.id, { reasoningLevel: level });
+    }
   };
 
   const handleNewChat = () => {
-    if (streamingConvId === activeConversation.id) {
+    if (streamingConvId === currentConvId) {
       abortRef.current?.abort();
       setStreamingConvId(null);
+      setStreamingAssistant(null);
     }
-    // Reuse empty current chat if it already has no messages
-    if (activeConversation.messages.length === 0) {
-      return;
-    }
-    const fresh = createEmptyConversation(activeConversation.reasoningLevel);
-    setConversations((prev) => [fresh, ...prev]);
-    setActiveId(fresh.id);
+    if (!persistedConv && displayedMessages.length === 0) return;
+    const nextDraft = crypto.randomUUID();
+    setDraftId(nextDraft);
+    setActiveId(nextDraft);
+    setFirestoreMessages([]);
+    setOptimisticUserMsg(null);
     autoScrollRef.current = true;
     setShowScrollDown(false);
   };
 
   const handleSelectChat = (id: string) => {
-    if (id === activeConversation.id) return;
+    if (id === currentConvId) return;
     if (streamingConvId) {
       abortRef.current?.abort();
       setStreamingConvId(null);
+      setStreamingAssistant(null);
+      setOptimisticUserMsg(null);
     }
     setActiveId(id);
     autoScrollRef.current = true;
     setShowScrollDown(false);
   };
 
-  const handleDeleteChat = (id: string) => {
+  const handleDeleteChat = async (id: string) => {
+    if (!user) return;
     if (streamingConvId === id) {
       abortRef.current?.abort();
       setStreamingConvId(null);
+      setStreamingAssistant(null);
     }
-    setConversations((prev) => {
-      const remaining = prev.filter((c) => c.id !== id);
-      if (remaining.length === 0) {
-        const fresh = createEmptyConversation(loadDefaultReasoning());
-        setActiveId(fresh.id);
-        return [fresh];
+    await deleteConversationWithMessages(user.uid, id);
+    if (id === currentConvId) {
+      const next = conversations.find((c) => c.id !== id);
+      if (next) {
+        setActiveId(next.id);
+      } else {
+        const nextDraft = crypto.randomUUID();
+        setDraftId(nextDraft);
+        setActiveId(nextDraft);
       }
-      if (id === activeId) {
-        setActiveId(remaining[0].id);
-      }
-      return remaining;
-    });
+    }
   };
 
-  const handleClearAll = () => {
+  const handleClearAll = async () => {
+    if (!user) return;
     abortRef.current?.abort();
     setStreamingConvId(null);
-    const fresh = createEmptyConversation(activeConversation.reasoningLevel);
-    setConversations([fresh]);
-    setActiveId(fresh.id);
+    setStreamingAssistant(null);
+    for (const conv of conversations) {
+      await deleteConversationWithMessages(user.uid, conv.id);
+    }
+    const nextDraft = crypto.randomUUID();
+    setDraftId(nextDraft);
+    setActiveId(nextDraft);
+    setFirestoreMessages([]);
   };
 
   const runAssistantStream = async (
+    uid: string,
     convId: string,
     historyForApi: ChatMessage[],
-    assistantMsgId: string,
+    assistantSeed: ChatMessage,
     level: ReasoningLevel
   ) => {
     abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
     setStreamingConvId(convId);
+    setStreamingAssistant(assistantSeed);
     autoScrollRef.current = true;
 
     const reasoningStartAt = Date.now();
     let reasoningEndedAt: number | null = null;
+    let latestAssistant = { ...assistantSeed };
 
     try {
+      const idToken = await auth.currentUser?.getIdToken();
+      if (!idToken) {
+        throw new Error('Session expirée, veuillez vous reconnecter.');
+      }
+
       await streamChatCompletion(
         historyForApi,
         level,
+        idToken,
         {
           onReasoningChunk: (chunk) => {
-            setConversations((prev) =>
-              prev.map((c) => {
-                if (c.id !== convId) return c;
-                return {
-                  ...c,
-                  messages: c.messages.map((m) =>
-                    m.id === assistantMsgId
-                      ? { ...m, reasoning: (m.reasoning ?? '') + chunk }
-                      : m
-                  ),
-                };
-              })
-            );
+            latestAssistant = {
+              ...latestAssistant,
+              reasoning: (latestAssistant.reasoning ?? '') + chunk,
+            };
+            setStreamingAssistant(latestAssistant);
           },
           onContentChunk: (chunk) => {
             if (reasoningEndedAt === null) {
               reasoningEndedAt = Date.now();
             }
             const duration = reasoningEndedAt - reasoningStartAt;
-            setConversations((prev) =>
-              prev.map((c) => {
-                if (c.id !== convId) return c;
-                return {
-                  ...c,
-                  updatedAt: Date.now(),
-                  messages: c.messages.map((m) =>
-                    m.id === assistantMsgId
-                      ? {
-                          ...m,
-                          content: m.content + chunk,
-                          reasoningDurationMs: m.reasoning ? duration : undefined,
-                        }
-                      : m
-                  ),
-                };
-              })
-            );
+            latestAssistant = {
+              ...latestAssistant,
+              content: latestAssistant.content + chunk,
+              reasoningDurationMs: latestAssistant.reasoning ? duration : undefined,
+            };
+            setStreamingAssistant(latestAssistant);
           },
-          onDone: () => {
+          onDone: async () => {
+            if (latestAssistant.content.trim() || latestAssistant.reasoning?.trim()) {
+              await saveMessageDoc(uid, convId, latestAssistant);
+              await updateConversationDoc(convId, {});
+            }
+            setStreamingAssistant(null);
             setStreamingConvId((curr) => (curr === convId ? null : curr));
           },
-          onError: (errMsg) => {
-            setConversations((prev) =>
-              prev.map((c) => {
-                if (c.id !== convId) return c;
-                return {
-                  ...c,
-                  messages: c.messages.map((m) =>
-                    m.id === assistantMsgId ? { ...m, error: errMsg } : m
-                  ),
-                };
-              })
-            );
+          onError: async (errMsg) => {
+            latestAssistant = { ...latestAssistant, error: errMsg };
+            await saveMessageDoc(uid, convId, latestAssistant);
+            setStreamingAssistant(null);
             setStreamingConvId((curr) => (curr === convId ? null : curr));
           },
         },
         controller.signal
       );
     } catch (err) {
-      if ((err as Error)?.name !== 'AbortError') {
+      if ((err as Error)?.name === 'AbortError') {
+        if (latestAssistant.content.trim() || latestAssistant.reasoning?.trim()) {
+          await saveMessageDoc(uid, convId, latestAssistant);
+        }
+      } else {
         const message =
           err instanceof Error ? err.message : 'Erreur lors de la requête.';
-        setConversations((prev) =>
-          prev.map((c) => {
-            if (c.id !== convId) return c;
-            return {
-              ...c,
-              messages: c.messages.map((m) =>
-                m.id === assistantMsgId ? { ...m, error: message } : m
-              ),
-            };
-          })
-        );
+        latestAssistant = { ...latestAssistant, error: message };
+        await saveMessageDoc(uid, convId, latestAssistant);
       }
+      setStreamingAssistant(null);
       setStreamingConvId((curr) => (curr === convId ? null : curr));
     }
   };
 
   const handleSendMessage = async (text: string, images: ImageAttachment[]) => {
-    const convId = activeConversation.id;
-    const level = activeConversation.reasoningLevel;
+    if (!user) return;
+    const convId = currentConvId;
+    const level = currentReasoningLevel;
     const now = Date.now();
 
     const userMsg: ChatMessage = {
@@ -344,6 +433,23 @@ export default function App() {
       createdAt: now,
     };
 
+    if (images.length > 0) {
+      setSessionImages((prev) => ({ ...prev, [userMsg.id]: images }));
+    }
+
+    setOptimisticUserMsg(userMsg);
+
+    if (!persistedConv) {
+      const title = buildTitleFromMessage(text, images.length > 0);
+      await createConversationDoc(user.uid, convId, title, level);
+      setActiveId(convId);
+    } else {
+      await updateConversationDoc(convId, {});
+    }
+
+    await saveMessageDoc(user.uid, convId, userMsg);
+
+    const historyForApi = [...displayedMessages, userMsg];
     const assistantMsg: ChatMessage = {
       id: crypto.randomUUID(),
       role: 'assistant',
@@ -353,30 +459,12 @@ export default function App() {
       createdAt: now + 1,
     };
 
-    const updatedHistory = [...activeConversation.messages, userMsg];
-    const shouldRename = activeConversation.messages.length === 0;
-
-    setConversations((prev) =>
-      prev.map((c) => {
-        if (c.id !== convId) return c;
-        return {
-          ...c,
-          title: shouldRename
-            ? buildTitleFromMessage(text, images.length > 0)
-            : c.title,
-          updatedAt: now,
-          messages: [...updatedHistory, assistantMsg],
-        };
-      })
-    );
-
-    await runAssistantStream(convId, updatedHistory, assistantMsg.id, level);
+    await runAssistantStream(user.uid, convId, historyForApi, assistantMsg, level);
   };
 
   const handleRegenerate = async () => {
-    if (streamingConvId) return;
-    const convId = activeConversation.id;
-    const msgs = activeConversation.messages;
+    if (!user || streamingConvId || !persistedConv) return;
+    const msgs = displayedMessages;
     if (msgs.length === 0) return;
 
     const last = msgs[msgs.length - 1];
@@ -384,7 +472,11 @@ export default function App() {
       last.role === 'assistant' ? msgs.slice(0, -1) : msgs;
     if (historyWithoutLast.length === 0) return;
 
-    const level = activeConversation.reasoningLevel;
+    if (last.role === 'assistant') {
+      await deleteMessageDoc(persistedConv.id, last.id);
+    }
+
+    const level = currentReasoningLevel;
     const assistantMsg: ChatMessage = {
       id: crypto.randomUUID(),
       role: 'assistant',
@@ -394,47 +486,109 @@ export default function App() {
       createdAt: Date.now(),
     };
 
-    setConversations((prev) =>
-      prev.map((c) =>
-        c.id === convId
-          ? {
-              ...c,
-              updatedAt: Date.now(),
-              messages: [...historyWithoutLast, assistantMsg],
-            }
-          : c
-      )
+    await runAssistantStream(
+      user.uid,
+      persistedConv.id,
+      historyWithoutLast,
+      assistantMsg,
+      level
     );
-
-    await runAssistantStream(convId, historyWithoutLast, assistantMsg.id, level);
   };
 
   const handleStopStreaming = () => {
     abortRef.current?.abort();
-    setStreamingConvId(null);
   };
 
-  const isStreaming = streamingConvId === activeConversation.id;
-  const messages = activeConversation.messages;
+  if (!authReady) {
+    return (
+      <div className="min-h-[100dvh] flex items-center justify-center bg-zinc-50 dark:bg-[#09090B] text-zinc-500 dark:text-zinc-400 text-sm">
+        Chargement...
+      </div>
+    );
+  }
+
+  if (!user) {
+    return (
+      <div className="min-h-[100dvh] flex flex-col bg-zinc-50 dark:bg-[#09090B] text-zinc-900 dark:text-zinc-100">
+        <header className="h-14 px-4 sm:px-6 flex items-center justify-between border-b border-zinc-200/80 dark:border-zinc-800/80">
+          <span className="font-display text-base font-semibold tracking-tight text-zinc-950 dark:text-white">
+            Lerat 1 Flash
+          </span>
+          <button
+            type="button"
+            onClick={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+            aria-label="Changer de thème"
+            className="min-h-[40px] min-w-[40px] rounded-xl flex items-center justify-center text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-white hover:bg-zinc-200/60 dark:hover:bg-zinc-800/70 transition-colors cursor-pointer"
+          >
+            {theme === 'dark' ? (
+              <Sun className="w-4 h-4 text-amber-400" />
+            ) : (
+              <Moon className="w-4 h-4 text-indigo-500" />
+            )}
+          </button>
+        </header>
+
+        <main className="flex-1 flex items-center justify-center p-6">
+          <motion.div
+            initial={{ opacity: 0, y: 12 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ duration: 0.24, ease: [0.16, 1, 0.3, 1] }}
+            className="max-w-sm w-full p-7 rounded-3xl bg-white dark:bg-zinc-900/80 border border-zinc-200/80 dark:border-zinc-800/80 text-center space-y-6"
+          >
+            <div className="space-y-2">
+              <h1 className="font-display text-2xl sm:text-3xl font-semibold tracking-tight text-zinc-950 dark:text-white text-balance">
+                Lerat 1 Flash
+              </h1>
+              <p className="text-sm text-zinc-500 dark:text-zinc-400 leading-relaxed">
+                Connectez-vous pour accéder à l’API sécurisée via Firebase et synchroniser vos discussions.
+              </p>
+            </div>
+
+            {authError && (
+              <p className="text-xs text-rose-500 bg-rose-500/10 border border-rose-500/20 rounded-xl p-2.5">
+                {authError}
+              </p>
+            )}
+
+            <button
+              type="button"
+              onClick={handleSignIn}
+              disabled={authLoading}
+              className="w-full min-h-[48px] px-5 rounded-xl bg-zinc-900 text-white dark:bg-white dark:text-zinc-950 text-sm font-medium flex items-center justify-center gap-3 hover:opacity-90 active:scale-[0.99] transition-all disabled:opacity-50 cursor-pointer"
+            >
+              <span>{authLoading ? 'Connexion...' : 'Continuer avec Google'}</span>
+            </button>
+          </motion.div>
+        </main>
+      </div>
+    );
+  }
+
+  const isStreaming = streamingConvId === currentConvId;
 
   return (
     <div className="h-[100dvh] w-full flex overflow-hidden bg-zinc-50 dark:bg-[#09090B] text-zinc-900 dark:text-zinc-100">
       <Sidebar
         conversations={conversations}
-        activeId={activeConversation.id}
+        activeId={currentConvId}
         onSelect={handleSelectChat}
         onNewChat={handleNewChat}
         onDelete={handleDeleteChat}
         onClearAll={handleClearAll}
         theme={theme}
         onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+        user={{
+          displayName: user.displayName,
+          email: user.email,
+          photoURL: user.photoURL,
+        }}
+        onSignOut={handleSignOut}
         desktopOpen={desktopSidebarOpen}
         mobileOpen={mobileSidebarOpen}
         onCloseMobile={() => setMobileSidebarOpen(false)}
       />
 
       <div className="flex-1 flex flex-col min-w-0 h-full relative">
-        {/* Top Bar: 3 clean zones */}
         <header className="h-14 shrink-0 px-3 sm:px-5 flex items-center justify-between gap-4 border-b border-zinc-200/80 dark:border-zinc-800/80 bg-zinc-50/85 dark:bg-[#09090B]/85 backdrop-blur-md z-20">
           <div className="flex items-center gap-2 min-w-0">
             <button
@@ -463,7 +617,7 @@ export default function App() {
           </div>
 
           <DesktopReasoningBar
-            value={activeConversation.reasoningLevel}
+            value={currentReasoningLevel}
             onChange={handleSelectReasoning}
             disabled={isStreaming}
           />
@@ -481,13 +635,12 @@ export default function App() {
           </div>
         </header>
 
-        {/* Scrollable Message Viewport */}
         <main
           ref={scrollContainerRef}
           onScroll={handleScroll}
           className="flex-1 overflow-y-auto px-4 sm:px-6"
         >
-          {messages.length === 0 ? (
+          {displayedMessages.length === 0 ? (
             <div className="min-h-full max-w-2xl mx-auto flex flex-col items-center justify-center py-10">
               <motion.div
                 initial={{ opacity: 0, y: 10 }}
@@ -528,8 +681,8 @@ export default function App() {
             </div>
           ) : (
             <div className="max-w-3xl mx-auto py-6 sm:py-8 space-y-6">
-              {messages.map((msg, idx) => {
-                const isLast = idx === messages.length - 1;
+              {displayedMessages.map((msg, idx) => {
+                const isLast = idx === displayedMessages.length - 1;
                 return (
                   <MessageItem
                     key={msg.id}
@@ -545,7 +698,6 @@ export default function App() {
           )}
         </main>
 
-        {/* Floating scroll-to-bottom button */}
         <AnimatePresence>
           {showScrollDown && (
             <motion.div
@@ -575,19 +727,18 @@ export default function App() {
           onSend={handleSendMessage}
           onStop={handleStopStreaming}
           isStreaming={isStreaming}
-          reasoningLevel={activeConversation.reasoningLevel}
+          reasoningLevel={currentReasoningLevel}
           onOpenMobileReasoning={() => setMobileReasoningOpen(true)}
         />
       </div>
 
       <MobileReasoningSheet
         open={mobileReasoningOpen}
-        value={activeConversation.reasoningLevel}
+        value={currentReasoningLevel}
         onChange={handleSelectReasoning}
         onClose={() => setMobileReasoningOpen(false)}
       />
 
-      {/* Image Lightbox */}
       <AnimatePresence>
         {lightboxImage && (
           <motion.div

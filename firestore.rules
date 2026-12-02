@@ -1,0 +1,138 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global safety net: deny everything by default
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidReasoningLevel(level) {
+      return level is string && level in ['Low', 'Medium', 'High', 'XHigh', 'Max'];
+    }
+
+    function isValidConversation(data) {
+      return data.keys().hasAll(['ownerId', 'title', 'reasoningLevel', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'title', 'reasoningLevel', 'createdAt', 'updatedAt'])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.title is string
+        && data.title.size() >= 1
+        && data.title.size() <= 120
+        && isValidReasoningLevel(data.reasoningLevel)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMessage(data, parentConversationId) {
+      return data.keys().hasAll(['ownerId', 'conversationId', 'role', 'content', 'createdAt'])
+        && data.keys().hasOnly([
+          'ownerId',
+          'conversationId',
+          'role',
+          'content',
+          'reasoning',
+          'reasoningDurationMs',
+          'reasoningLevel',
+          'hasImages',
+          'error',
+          'createdAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && isValidId(data.conversationId)
+        && data.conversationId == parentConversationId
+        && data.role is string
+        && data.role in ['user', 'assistant']
+        && data.content is string
+        && data.content.size() <= 100000
+        && (!('reasoning' in data) || (data.reasoning is string && data.reasoning.size() <= 100000))
+        && (!('reasoningDurationMs' in data) || (data.reasoningDurationMs is number && data.reasoningDurationMs >= 0))
+        && (!('reasoningLevel' in data) || isValidReasoningLevel(data.reasoningLevel))
+        && (!('hasImages' in data) || data.hasImages is bool)
+        && (!('error' in data) || (data.error is string && data.error.size() <= 1000))
+        && data.createdAt is timestamp;
+    }
+
+    match /conversations/{conversationId} {
+      allow get: if isVerifiedUser()
+        && isValidId(conversationId)
+        && existing().ownerId == request.auth.uid;
+
+      allow list: if isVerifiedUser()
+        && existing().ownerId == request.auth.uid;
+
+      allow create: if isVerifiedUser()
+        && isValidId(conversationId)
+        && isValidConversation(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidId(conversationId)
+        && isValidConversation(incoming())
+        && existing().ownerId == request.auth.uid
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['title', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['reasoningLevel', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['title', 'reasoningLevel', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['updatedAt'])
+        );
+
+      allow delete: if isVerifiedUser()
+        && isValidId(conversationId)
+        && existing().ownerId == request.auth.uid;
+
+      match /messages/{messageId} {
+        allow get: if isVerifiedUser()
+          && isValidId(conversationId)
+          && isValidId(messageId)
+          && existing().ownerId == request.auth.uid
+          && get(/databases/$(database)/documents/conversations/$(conversationId)).data.ownerId == request.auth.uid;
+
+        allow list: if isVerifiedUser()
+          && isValidId(conversationId)
+          && existing().ownerId == request.auth.uid;
+
+        allow create: if isVerifiedUser()
+          && isValidId(conversationId)
+          && isValidId(messageId)
+          && isValidMessage(incoming(), conversationId)
+          && incoming().createdAt == request.time
+          && exists(/databases/$(database)/documents/conversations/$(conversationId))
+          && get(/databases/$(database)/documents/conversations/$(conversationId)).data.ownerId == request.auth.uid;
+
+        allow update: if false;
+
+        allow delete: if isVerifiedUser()
+          && isValidId(conversationId)
+          && isValidId(messageId)
+          && existing().ownerId == request.auth.uid
+          && get(/databases/$(database)/documents/conversations/$(conversationId)).data.ownerId == request.auth.uid;
+      }
+    }
+  }
+}

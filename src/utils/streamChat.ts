@@ -32,6 +32,7 @@ function serializeMessages(messages: ChatMessage[]) {
 export async function streamChatCompletion(
   messages: ChatMessage[],
   reasoningLevel: ReasoningLevel,
+  idToken: string,
   handlers: StreamHandlers,
   signal: AbortSignal
 ): Promise<void> {
@@ -39,6 +40,7 @@ export async function streamChatCompletion(
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
+      Authorization: `Bearer ${idToken}`,
     },
     body: JSON.stringify({
       messages: serializeMessages(messages),

@@ -1,0 +1,114 @@
+{
+  "entities": {
+    "Conversation": {
+      "title": "Conversation",
+      "description": "A user-owned AI chat conversation thread.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the conversation owner."
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Display title of the conversation."
+        },
+        "reasoningLevel": {
+          "type": "string",
+          "enum": ["Low", "Medium", "High", "XHigh", "Max"],
+          "description": "Active reasoning effort preset for the conversation."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the conversation was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the last update."
+        }
+      },
+      "required": ["ownerId", "title", "reasoningLevel", "createdAt", "updatedAt"]
+    },
+    "Message": {
+      "title": "Message",
+      "description": "A single user or assistant message inside a conversation.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the message owner."
+        },
+        "conversationId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Parent conversation document ID."
+        },
+        "role": {
+          "type": "string",
+          "enum": ["user", "assistant"],
+          "description": "Sender role."
+        },
+        "content": {
+          "type": "string",
+          "maxLength": 100000,
+          "description": "Message text or markdown body."
+        },
+        "reasoning": {
+          "type": "string",
+          "maxLength": 100000,
+          "description": "Optional reasoning trace text."
+        },
+        "reasoningDurationMs": {
+          "type": "number",
+          "description": "Reasoning duration in milliseconds."
+        },
+        "reasoningLevel": {
+          "type": "string",
+          "enum": ["Low", "Medium", "High", "XHigh", "Max"],
+          "description": "Reasoning level used for this assistant reply."
+        },
+        "hasImages": {
+          "type": "boolean",
+          "description": "Whether image attachments were included during the live session."
+        },
+        "error": {
+          "type": "string",
+          "maxLength": 1000,
+          "description": "Optional error message if generation failed."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the message was persisted."
+        }
+      },
+      "required": ["ownerId", "conversationId", "role", "content", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/conversations/{conversationId}": {
+      "schema": {
+        "$ref": "#/entities/Conversation"
+      },
+      "description": "Private conversations owned by authenticated users."
+    },
+    "/conversations/{conversationId}/messages/{messageId}": {
+      "schema": {
+        "$ref": "#/entities/Message"
+      },
+      "description": "Ordered chat messages belonging to a parent conversation."
+    }
+  }
+}
